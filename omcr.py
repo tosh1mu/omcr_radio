@@ -103,8 +103,8 @@ def _parse_mp3_duration(data: bytes, offset: int, file_size: int) -> int:
     return int(file_size * 8 / bitrate)
 
 
-def get_mp3_duration(url: str) -> int:
-    """MP3のURLから再生時間（秒）を推定する。取得失敗時は0を返す。"""
+def get_mp3_info(url: str) -> Tuple[int, int]:
+    """MP3のURLから (再生時間[秒], ファイルサイズ[byte]) を取得する。取得失敗時は0。"""
     try:
         res = requests.get(url, headers={'Range': 'bytes=0-16383'}, timeout=10)
         data = res.content
@@ -116,7 +116,7 @@ def get_mp3_duration(url: str) -> int:
             file_size = int(res.headers.get('Content-Length', 0))
 
         if file_size == 0:
-            return 0
+            return (0, 0)
 
         offset = _skip_id3v2(data)
 
@@ -128,10 +128,31 @@ def get_mp3_duration(url: str) -> int:
             data = res2.content
             offset = 0
 
-        return _parse_mp3_duration(data, offset, file_size)
+        return (_parse_mp3_duration(data, offset, file_size), file_size)
     except Exception as e:
-        print(f"Warning: Failed to get MP3 duration from {url}: {e}")
+        print(f"Warning: Failed to get MP3 info from {url}: {e}")
+        return (0, 0)
+
+
+def get_mp3_duration(url: str) -> int:
+    """MP3のURLから再生時間（秒）を推定する。取得失敗時は0を返す。"""
+    return get_mp3_info(url)[0]
+
+
+def get_mp3_size(url: str) -> int:
+    """HEADリクエストでMP3のファイルサイズ（byte）を取得する。取得失敗時は0を返す。"""
+    try:
+        res = requests.head(url, allow_redirects=True, timeout=10)
+        res.raise_for_status()
+        return int(res.headers.get('Content-Length', 0))
+    except Exception as e:
+        print(f"Warning: Failed to get MP3 size from {url}: {e}")
         return 0
+
+
+def normalize_mp3_url(url: str) -> str:
+    """プロトコル相対URL（//host/...）を https に補完する"""
+    return f"https:{url}" if url.startswith("//") else url
 
 
 @dataclass(frozen=True, order=True)
@@ -142,6 +163,8 @@ class Episode:
     mp3_url: str
     article_url: str
     duration: int = 0  # 再生時間（秒）、0は不明
+    file_size: int = 0  # ファイルサイズ（byte）、0は不明
+    guid: str = ""  # 空の場合は article_url を使用
 
 
 @dataclass
@@ -163,6 +186,7 @@ class RadioPage:
         self.tags: List[str] = []
         self.mp3_urls: List[str] = []
         self.mp3_durations: List[int] = []
+        self.mp3_sizes: List[int] = []
 
         if url:
             self._load_from_url(url)
@@ -211,32 +235,62 @@ class RadioPage:
             mp3_links = soup.find_all("a", attrs={"href": MP3_LINK_PATTERN})
             self.mp3_urls = [str(link.get("href")) for link in mp3_links]
 
-            # 各MP3の再生時間を取得
+            # 各MP3の再生時間・ファイルサイズを取得
             self.mp3_durations = []
+            self.mp3_sizes = []
             for mp3_url in self.mp3_urls:
-                duration = get_mp3_duration(mp3_url)
+                duration, size = get_mp3_info(normalize_mp3_url(mp3_url))
                 self.mp3_durations.append(duration)
+                self.mp3_sizes.append(size)
 
             print(f"{len(self.mp3_urls)} mp3(s) found from {self.title}.")
         except (AttributeError, IndexError) as e:
             raise FetchError(f"Failed to parse page content: {e}") from e
 
-    def get_episodes(self) -> List[Episode]:
-        # キャッシュ互換性: mp3_durationsが無い場合は0で埋める
-        durations = getattr(self, 'mp3_durations', [])
-        if len(durations) < len(self.mp3_urls):
-            durations = durations + [0] * (len(self.mp3_urls) - len(durations))
+    def fill_missing_sizes(self) -> int:
+        """ファイルサイズ未取得（0）のMP3についてサイズを取得する。取得できた件数を返す。"""
+        n = len(self.mp3_urls)
+        sizes = list(getattr(self, 'mp3_sizes', []))
+        sizes = (sizes + [0] * n)[:n]
+        filled = 0
+        for i, mp3_url in enumerate(self.mp3_urls):
+            if sizes[i] == 0:
+                sizes[i] = get_mp3_size(normalize_mp3_url(mp3_url))
+                if sizes[i] > 0:
+                    filled += 1
+        self.mp3_sizes = sizes
+        return filled
 
+    def get_episodes(self) -> List[Episode]:
+        # キャッシュ互換性: mp3_durations / mp3_sizes が無い場合は0で埋める
+        n = len(self.mp3_urls)
+        durations = (list(getattr(self, 'mp3_durations', [])) + [0] * n)[:n]
+        sizes = (list(getattr(self, 'mp3_sizes', [])) + [0] * n)[:n]
+
+        # プロトコル相対URL（//...）を https に正規化し、同一MP3への重複リンクを除外
+        entries = []
+        seen = set()
+        for i, mp3_url in enumerate(self.mp3_urls):
+            normalized = normalize_mp3_url(mp3_url)
+            if normalized in seen:
+                continue
+            seen.add(normalized)
+            entries.append((normalized, durations[i], sizes[i]))
+
+        # guid: 1本目は従来どおり記事URL（購読済みアプリでの重複を避けるため）、
+        # 2本目以降は記事URLに連番を付けて一意にし、タイトルにも連番を付ける
         return [
             Episode(
-                self.title,
+                self.title if i == 0 else f"{self.title}（{i + 1}）",
                 self.pub_date + datetime.timedelta(seconds=i + 1),
                 self.description,
                 mp3_url,
                 self.url,
-                durations[i],
+                duration,
+                size,
+                self.url if i == 0 else f"{self.url}#{i + 1}",
             )
-            for i, mp3_url in enumerate(self.mp3_urls)
+            for i, (mp3_url, duration, size) in enumerate(entries)
         ]
 
 
@@ -395,7 +449,9 @@ class TagHandler:
             if hasattr(page, old_name) and not hasattr(page, new_name):
                 setattr(page, new_name, getattr(page, old_name))
 
-        # mp3_durationsが無い場合はデフォルト値を設定
+        # mp3_durations / mp3_sizes が無い場合はデフォルト値を設定
+        mp3_urls = getattr(page, 'mp3_urls', [])
         if not hasattr(page, 'mp3_durations'):
-            mp3_urls = getattr(page, 'mp3_urls', [])
             page.mp3_durations = [0] * len(mp3_urls)
+        if not hasattr(page, 'mp3_sizes'):
+            page.mp3_sizes = [0] * len(mp3_urls)
