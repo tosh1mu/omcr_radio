@@ -60,6 +60,11 @@ def collect_episodes(tag: str, status: str) -> List[omcr.Episode]:
             print(f"Tag '{tag}' not found in cache, refreshing...")
             tag_handler.refresh()
 
+        # enclosure length 用にファイルサイズ未取得分を補完（初回のみ一括取得）
+        filled = sum(article.fill_missing_sizes() for article in tag_handler.articles)
+        if filled:
+            print(f"Filled file size for {filled} mp3(s) in tag '{tag}'")
+
         tag_handler.save()
 
         episodes = [
@@ -73,6 +78,11 @@ def collect_episodes(tag: str, status: str) -> List[omcr.Episode]:
     except Exception as e:
         print(f"Warning: Failed to process tag '{tag}': {e}")
         return []
+
+
+def episode_sort_key(episode: omcr.Episode):
+    """配信日時順（同日時は記事URL・MP3 URLで安定化）"""
+    return (episode.pub_date, episode.article_url, episode.mp3_url)
 
 
 def build_podcast(channel: Channel, episodes: List[omcr.Episode], config: Config) -> podcast.Podcast:
@@ -93,7 +103,7 @@ def build_podcast(channel: Channel, episodes: List[omcr.Episode], config: Config
     if not episodes:
         print(f"Warning: No episodes found for channel '{channel.title}'")
 
-    for episode in sorted(episodes, reverse=True):
+    for episode in sorted(episodes, key=episode_sort_key, reverse=True):
         try:
             pod.add_episode(
                 episode.title,
@@ -102,6 +112,8 @@ def build_podcast(channel: Channel, episodes: List[omcr.Episode], config: Config
                 episode.mp3_url,
                 episode.article_url,
                 episode.duration,
+                episode.file_size,
+                episode.guid,
             )
         except Exception as e:
             print(f"Warning: Failed to add episode '{episode.title}': {e}")
@@ -126,15 +138,17 @@ def process_channel(channel: Channel, config: Config) -> None:
         for episode in collect_episodes(tag, channel.status)
     ]
 
-    # 重複排除（article_url で一意性を保証）
-    seen_urls = set()
+    # 重複排除（複数タグに同一記事が載る場合に備え、記事URL+MP3 URLで一意化。
+    # 1記事に複数MP3がある場合は全て残す）
+    seen_keys = set()
     unique_episodes = []
     for episode in episodes:
-        if episode.article_url not in seen_urls:
+        key = (episode.article_url, episode.mp3_url)
+        if key not in seen_keys:
             unique_episodes.append(episode)
-            seen_urls.add(episode.article_url)
+            seen_keys.add(key)
 
-    unique_episodes.sort(reverse=True)  # 新しい順にソート
+    unique_episodes.sort(key=episode_sort_key, reverse=True)  # 新しい順にソート
 
     pod = build_podcast(channel, unique_episodes, config)
     save_podcast(pod, channel, config)

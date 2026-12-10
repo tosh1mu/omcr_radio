@@ -25,6 +25,8 @@ RSS_TEMPLATE = """<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/po
         <itunes:image href="https://"/>
         <language>ja-jp</language>
         <link>link</link>
+        <itunes:category text="Comedy"/>
+        <itunes:explicit>false</itunes:explicit>
     </channel>
 </rss>"""
 
@@ -47,6 +49,8 @@ class EpisodeInfo:
     mp3_url: str
     article_url: str
     duration: int = 0  # 再生時間（秒）、0は不明
+    file_size: int = 0  # ファイルサイズ（byte）、0は不明
+    guid: str = ""  # 空の場合は article_url を使用
 
 
 class Podcast:
@@ -97,6 +101,8 @@ class Podcast:
         ep_mp3_url: str,
         article_url: str,
         duration: int = 0,
+        file_size: int = 0,
+        guid: str = "",
     ) -> None:
         episode = EpisodeInfo(
             title=ep_title,
@@ -105,6 +111,8 @@ class Podcast:
             mp3_url=ep_mp3_url,
             article_url=article_url,
             duration=duration,
+            file_size=file_size,
+            guid=guid or article_url,
         )
         self._episodes.append(episode)
         self._add_episode_to_dom(episode)
@@ -121,6 +129,7 @@ class Podcast:
 
         enclosure = self._dom.createElement("enclosure")
         enclosure.setAttribute("url", episode.mp3_url)
+        enclosure.setAttribute("length", str(max(episode.file_size, 0)))
         enclosure.setAttribute("type", "audio/mpeg")
         item.appendChild(enclosure)
 
@@ -131,8 +140,9 @@ class Podcast:
             duration_str = f"{h:02d}:{m:02d}:{s:02d}"
             item.appendChild(self._create_element("itunes:duration", duration_str))
 
-        guid = self._create_element("guid", episode.article_url)
-        guid.setAttribute("isPermaLink", "True")
+        # isPermaLink="true" は guid がそのままURLとして有効な場合のみ
+        guid = self._create_element("guid", episode.guid)
+        guid.setAttribute("isPermaLink", "true" if episode.guid == episode.article_url else "false")
         item.appendChild(guid)
 
     def create_rss(self, rss_path: str) -> None:
