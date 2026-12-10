@@ -140,14 +140,45 @@ def get_mp3_duration(url: str) -> int:
 
 
 def get_mp3_size(url: str) -> int:
-    """HEADリクエストでMP3のファイルサイズ（byte）を取得する。取得失敗時は0を返す。"""
+    """MP3のファイルサイズ（byte）を取得する。
+
+    HEAD の Content-Length を優先し、得られない場合は Range GET（先頭1byte）の
+    Content-Range から総サイズを得る。404 の場合は -1（再取得しない目印）、
+    その他の失敗は 0（未取得扱い。次回実行時に再取得）を返す。
+    """
+    headers = {'Accept-Encoding': 'identity'}
     try:
-        res = requests.head(url, allow_redirects=True, timeout=10)
-        res.raise_for_status()
-        return int(res.headers.get('Content-Length', 0))
+        res = requests.head(url, headers=headers, allow_redirects=True, timeout=10)
+        if res.status_code == 404:
+            print(f"Warning: MP3 not found: {url}")
+            return -1
+        if res.ok:
+            size = int(res.headers.get('Content-Length', 0) or 0)
+            if size > 0:
+                return size
     except Exception as e:
-        print(f"Warning: Failed to get MP3 size from {url}: {e}")
-        return 0
+        print(f"Warning: HEAD failed for {url}: {e}")
+
+    try:
+        res = requests.get(
+            url, headers={**headers, 'Range': 'bytes=0-0'}, stream=True, timeout=10
+        )
+        res.close()
+        if res.status_code == 404:
+            print(f"Warning: MP3 not found: {url}")
+            return -1
+        content_range = res.headers.get('Content-Range', '')
+        if '/' in content_range and content_range.split('/')[-1].isdigit():
+            return int(content_range.split('/')[-1])
+        if res.status_code == 200:
+            size = int(res.headers.get('Content-Length', 0) or 0)
+            if size > 0:
+                return size
+    except Exception as e:
+        print(f"Warning: Range GET failed for {url}: {e}")
+
+    print(f"Warning: Failed to get MP3 size from {url}")
+    return 0
 
 
 def normalize_mp3_url(url: str) -> str:
